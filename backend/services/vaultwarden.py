@@ -21,6 +21,10 @@ from models.vaultwarden_config import VaultwardenConfig
 
 logger = logging.getLogger(__name__)
 
+# Vaultwarden >= 1.38.0 rejects logins without a client version. Keep this below the versions
+# that support V2 account encryption, which this client cannot decrypt.
+_CLIENT_HEADERS = {"Bitwarden-Client-Version": "2026.6.0"}
+
 
 # ── Bitwarden Crypto ─────────────────────────────────────────────────────────
 
@@ -122,7 +126,7 @@ class VaultwardenClient:
 
     async def _get_kdf_iterations(self) -> int:
         url = f"{self.base}/api/accounts/prelogin"
-        async with httpx.AsyncClient(timeout=10, verify=False) as client:
+        async with httpx.AsyncClient(timeout=10, verify=False, headers=_CLIENT_HEADERS) as client:
             resp = await client.post(url, json={"email": self.email})
             if resp.status_code != 200:
                 return 600000
@@ -136,7 +140,7 @@ class VaultwardenClient:
         hashed_password = _hash_password(self.password, self.email, iterations)
 
         url = f"{self.base}/identity/connect/token"
-        async with httpx.AsyncClient(timeout=15, verify=False) as client:
+        async with httpx.AsyncClient(timeout=15, verify=False, headers=_CLIENT_HEADERS) as client:
             resp = await client.post(url, data={
                 "grant_type": "password",
                 "username": self.email,
@@ -174,7 +178,7 @@ class VaultwardenClient:
 
     async def sync_vault(self) -> dict:
         url = f"{self.base}/api/sync"
-        async with httpx.AsyncClient(timeout=30, verify=False) as client:
+        async with httpx.AsyncClient(timeout=30, verify=False, headers=_CLIENT_HEADERS) as client:
             resp = await client.get(url, headers=self._headers())
             resp.raise_for_status()
             data = resp.json()
