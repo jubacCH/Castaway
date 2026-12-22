@@ -100,6 +100,8 @@ Vault entries are matched to connections when:
 1. Entry name contains **"ssh"** (case-insensitive)
 2. Connection FQDN (e.g. `proxmox.b8n.ch`) appears in the entry name
 
+If the vault account uses two-factor login, add its personal API key (`client_id` and `client_secret`) in the Keyring settings. The master password is still needed to decrypt the vault.
+
 Name your vault entries like: `SSH proxmox.b8n.ch`, `SSH nas.example.com`
 
 ## CLI

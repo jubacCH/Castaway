@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import hmac
 import logging
 import os
 from datetime import datetime
@@ -24,6 +25,10 @@ logger = logging.getLogger(__name__)
 # Vaultwarden >= 1.38.0 rejects logins without a client version. Keep this below the versions
 # that support V2 account encryption, which this client cannot decrypt.
 _CLIENT_HEADERS = {"Bitwarden-Client-Version": "2026.6.0"}
+
+
+class VaultLoginError(ValueError):
+    """Login problem whose message is safe to show to the user."""
 
 
 # ── Bitwarden Crypto ─────────────────────────────────────────────────────────
@@ -76,6 +81,12 @@ def _decrypt_symmetric_key(encrypted_key_b64: str, master_key: bytes) -> tuple[b
     iv = base64.b64decode(segments[0])
     data = base64.b64decode(segments[1])
 
+    # An API key login does not check the master password, so a wrong one only shows up here
+    if len(segments) > 2:
+        expected = hmac.new(mac_key, iv + data, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected, base64.b64decode(segments[2])):
+            raise VaultLoginError("Email or master password is wrong")
+
     decrypted = _decrypt_aes_cbc(data, iv, enc_key)
 
     # The decrypted key is 64 bytes: first 32 = enc_key, last 32 = mac_key
@@ -116,16 +127,19 @@ def _decrypt_cipher_string(encrypted: str, enc_key: bytes, mac_key: bytes) -> st
 class VaultwardenClient:
     """Async client for Bitwarden/Vaultwarden API with client-side decryption."""
 
-    def __init__(self, base_url: str, email: str, password: str):
+    def __init__(self, base_url: str, email: str, password: str,
+                 client_id: str = "", client_secret: str = ""):
         self.base = base_url.rstrip("/")
         self.email = email
         self.password = password
+        self.client_id = client_id
+        self.client_secret = client_secret
         self._access_token: str | None = None
         self._enc_key: bytes | None = None
         self._mac_key: bytes | None = None
 
     async def _get_kdf_iterations(self) -> int:
-        url = f"{self.base}/api/accounts/prelogin"
+        url = f"{self.base}/identity/accounts/prelogin"
         async with httpx.AsyncClient(timeout=10, verify=False, headers=_CLIENT_HEADERS) as client:
             resp = await client.post(url, json={"email": self.email})
             if resp.status_code != 200:
@@ -137,21 +151,41 @@ class VaultwardenClient:
         """Authenticate and derive decryption keys."""
         iterations = await self._get_kdf_iterations()
         master_key = _make_master_key(self.password, self.email, iterations)
-        hashed_password = _hash_password(self.password, self.email, iterations)
+
+        form = {
+            "scope": "api offline_access",
+            "client_id": "web",
+            "deviceType": "10",
+            "deviceIdentifier": "castaway-session-manager",
+            "deviceName": "Castaway",
+        }
+        if self.client_id and self.client_secret:
+            form |= {
+                "grant_type": "client_credentials",
+                "scope": "api",
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+            }
+        else:
+            form |= {
+                "grant_type": "password",
+                "username": self.email,
+                "password": _hash_password(self.password, self.email, iterations),
+            }
 
         url = f"{self.base}/identity/connect/token"
         async with httpx.AsyncClient(timeout=15, verify=False, headers=_CLIENT_HEADERS) as client:
-            resp = await client.post(url, data={
-                "grant_type": "password",
-                "username": self.email,
-                "password": hashed_password,
-                "scope": "api offline_access",
-                "client_id": "web",
-                "deviceType": "10",
-                "deviceIdentifier": "castaway-session-manager",
-                "deviceName": "Castaway",
-            }, headers={"Content-Type": "application/x-www-form-urlencoded"})
+            resp = await client.post(url, data=form)
             if resp.status_code != 200:
+                if resp.status_code == 429:
+                    raise VaultLoginError("Too many vault logins, try again in a minute")
+                if "TwoFactorProviders" in resp.text:
+                    raise VaultLoginError(
+                        "This account uses two-factor login. Add its personal API key.")
+                if form["grant_type"] == "client_credentials" and resp.status_code in (400, 401):
+                    logger.error("Vault API key login failed (%s): %s",
+                                 resp.status_code, resp.text[:200])
+                    raise VaultLoginError("The vault rejected the API key login")
                 raise ValueError(f"Auth failed ({resp.status_code}): {resp.text[:200]}")
             data = resp.json()
             self._access_token = data.get("access_token")
@@ -240,7 +274,11 @@ class VaultwardenClient:
 def client_from_config(config: VaultwardenConfig) -> VaultwardenClient:
     email = decrypt_value(config.encrypted_email) if config.encrypted_email else ""
     password = decrypt_value(config.encrypted_password) if config.encrypted_password else ""
-    return VaultwardenClient(base_url=config.url, email=email, password=password)
+    client_id = decrypt_value(config.encrypted_client_id) if config.encrypted_client_id else ""
+    client_secret = (decrypt_value(config.encrypted_client_secret)
+                     if config.encrypted_client_secret else "")
+    return VaultwardenClient(base_url=config.url, email=email, password=password,
+                             client_id=client_id, client_secret=client_secret)
 
 
 async def preview_credentials(config: VaultwardenConfig) -> list[dict]:

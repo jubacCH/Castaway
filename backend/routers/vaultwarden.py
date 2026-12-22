@@ -18,6 +18,9 @@ router = APIRouter(prefix="/api/vaultwarden/configs")
 def _safe_error(e: Exception, context: str) -> str:
     """Return a sanitized error message, log full details server-side."""
     logger.error("%s: %s", context, e, exc_info=True)
+    from services.vaultwarden import VaultLoginError
+    if isinstance(e, VaultLoginError):
+        return str(e)
     msg = str(e).lower()
     if "auth" in msg or "password" in msg or "401" in msg or "403" in msg:
         return "Authentication failed"
@@ -37,6 +40,8 @@ class VaultwardenConfigCreate(BaseModel):
     url: str = Field(..., min_length=1)
     email: str
     password: str
+    client_id: str | None = None
+    client_secret: str | None = None
 
 
 class VaultwardenConfigUpdate(BaseModel):
@@ -44,6 +49,8 @@ class VaultwardenConfigUpdate(BaseModel):
     url: str | None = None
     email: str | None = None
     password: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
 
 
 class AssignRequest(BaseModel):
@@ -59,12 +66,24 @@ def _require_user(request: Request):
     return getattr(request.state, "current_user", None)
 
 
+def _encrypt_or_none(value: str | None) -> str | None:
+    value = (value or "").strip()
+    return encrypt_value(value) if value else None
+
+
+def _api_key_error(cfg: VaultwardenConfig) -> str | None:
+    if bool(cfg.encrypted_client_id) != bool(cfg.encrypted_client_secret):
+        return "The API key needs both client_id and client_secret"
+    return None
+
+
 def _config_to_dict(cfg: VaultwardenConfig) -> dict:
     return {
         "id": cfg.id,
         "name": cfg.name,
         "url": cfg.url,
         "has_email": bool(cfg.encrypted_email),
+        "has_api_key": bool(cfg.encrypted_client_id and cfg.encrypted_client_secret),
         "last_sync_at": str(cfg.last_sync_at) if cfg.last_sync_at else None,
         "created_at": str(cfg.created_at) if cfg.created_at else None,
     }
@@ -94,7 +113,11 @@ async def create_config(request: Request, body: VaultwardenConfigCreate,
         url=body.url.rstrip("/"),
         encrypted_email=encrypt_value(body.email),
         encrypted_password=encrypt_value(body.password),
+        encrypted_client_id=_encrypt_or_none(body.client_id),
+        encrypted_client_secret=_encrypt_or_none(body.client_secret),
     )
+    if error := _api_key_error(cfg):
+        return JSONResponse({"error": error}, status_code=400)
     db.add(cfg)
     await db.commit()
     return _config_to_dict(cfg)
@@ -119,6 +142,12 @@ async def update_config(request: Request, config_id: int, body: VaultwardenConfi
         cfg.encrypted_email = encrypt_value(body.email) if body.email else None
     if body.password is not None:
         cfg.encrypted_password = encrypt_value(body.password) if body.password else None
+    if body.client_id is not None:
+        cfg.encrypted_client_id = _encrypt_or_none(body.client_id)
+    if body.client_secret is not None:
+        cfg.encrypted_client_secret = _encrypt_or_none(body.client_secret)
+    if error := _api_key_error(cfg):
+        return JSONResponse({"error": error}, status_code=400)
 
     await db.commit()
     return _config_to_dict(cfg)

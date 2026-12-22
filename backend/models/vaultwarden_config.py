@@ -16,5 +16,8 @@ class VaultwardenConfig(Base):
     url = Column(String(512), nullable=False)
     encrypted_email = Column(Text, nullable=True)
     encrypted_password = Column(Text, nullable=True)
+    # Personal API key: logs in without two-factor; the master password still decrypts the vault
+    encrypted_client_id = Column(Text, nullable=True)
+    encrypted_client_secret = Column(Text, nullable=True)
     last_sync_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
